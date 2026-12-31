@@ -175,6 +175,23 @@ test('search words still drop new when it describes a study', () => {
   assert.equal(keywords('New Research looked at tea'), 'looked tea');
 });
 
+test('search words keep dotted abbreviations such as U.S. and U.N.', () => {
+  assert.equal(keywords('The U.S. economy grew last year'), 'U.S. economy grew last');
+  assert.equal(keywords('The U.N. sent food to the city'), 'U.N. sent food city');
+  assert.equal(keywords('The U.S.A. economy grew'), 'U.S.A. economy grew');
+});
+
+test('search words drop a.m., p.m., e.g. and i.e.', () => {
+  assert.equal(keywords('The shop opens at 9 a.m. daily'), 'shop opens daily');
+  assert.equal(keywords('Fruit, e.g. apples, helps memory'), 'Fruit apples helps memory');
+  assert.equal(keywords('It closed at 9 p.m. i.e. late'), 'closed late');
+});
+
+test('a dotted abbreviation still counts as a word in a short claim', () => {
+  assert.deepEqual(extractClaims('U.S. economy grew.').claims.map(claim => claim.text), ['U.S. economy grew']);
+  assert.equal(notEnglish('The U.S. economy grew last year and people said so'), '');
+});
+
 test('status comes only from the sources added', () => {
   const status = (...relationships) => claimStatus(claimWith(...relationships)).status;
   assert.equal(status(), 'UNVERIFIED');
