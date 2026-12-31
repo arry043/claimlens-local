@@ -142,9 +142,11 @@
   }
 
   // Dotted abbreviations such as "U.S." stay one word, so they can be search words.
-  // The lookbehind keeps the tail of a longer word, such as "example.com", out of it.
+  // The lookbehind keeps the tail of a longer word, such as "example.com", out of it,
+  // and the lookahead stops the abbreviation eating the first letter of a longer
+  // component, as in "I.B.Market" or "a.bread".
   function wordsIn(text) {
-    return text.match(/(?<![\p{L}\p{N}])\p{L}(?:\.\p{L})+\.?|[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu) || [];
+    return text.match(/(?<![\p{L}\p{N}])\p{L}(?:\.\p{L})+\.?(?![\p{L}\p{N}]|\.[\p{L}\p{N}]{2,})|[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu) || [];
   }
 
   // Dotted abbreviations that say nothing about the topic.

@@ -181,6 +181,11 @@ test('search words keep dotted abbreviations such as U.S. and U.N.', () => {
   assert.equal(keywords('The U.S.A. economy grew'), 'U.S.A. economy grew');
 });
 
+test('search words do not eat the first letter of a longer dotted component', () => {
+  assert.equal(keywords('The I.B.Market service failed'), 'Market service failed');
+  assert.equal(keywords('Fresh a.bread daily'), 'Fresh bread daily');
+});
+
 test('search words drop a.m., p.m., e.g. and i.e.', () => {
   assert.equal(keywords('The shop opens at 9 a.m. daily'), 'shop opens daily');
   assert.equal(keywords('Fruit, e.g. apples, helps memory'), 'Fruit apples helps memory');
