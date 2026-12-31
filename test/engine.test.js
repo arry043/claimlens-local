@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { extractClaims, splitSentences, keywords, claimStatus, searchLinks, webAddress, toMarkdown, MAX_CLAIMS } = require('../engine.js');
+const { extractClaims, notEnglish, findMatches, findFlags, splitSentences, keywords, claimStatus, searchLinks, webAddress, toMarkdown, MAX_CLAIMS } = require('../engine.js');
 
 const claimWith = (...relationships) => ({ text: 'x', flags: [], evidence: relationships.map(relationship => ({ title: 't', relationship })) });
 
@@ -10,15 +10,130 @@ test('splits sentences but keeps decimals, web addresses and quotes whole', () =
   assert.deepEqual(splitSentences('First line\nSecond line'), ['First line', 'Second line']);
 });
 
+test('a Unicode ellipsis ends a sentence unless followed by lowercase text', () => {
+  assert.deepEqual(splitSentences('Prices rose sharply… The bank acted quickly.'), ['Prices rose sharply…', 'The bank acted quickly.']);
+  assert.deepEqual(splitSentences('He waited… and then left.'), ['He waited… and then left.']);
+  assert.deepEqual(splitSentences('She said "prices rose…" The bank acted quickly.'), ['She said "prices rose…"', 'The bank acted quickly.']);
+  assert.deepEqual(extractClaims('Prices rose sharply… The bank acted quickly.').claims.map(claim => claim.text), ['Prices rose sharply', 'The bank acted quickly']);
+});
+
+test('splits claims at emoji before a capital letter, keeping complete sequences together', () => {
+  const first = 'The bridge closed today';
+  const second = 'The road opened today';
+  for (const separator of ['😱', '😱🚧', '🇫🇷 👩🏽‍🔬', '🇫🇷🚧', '1️⃣', '☕️\u00a0']) {
+    assert.deepEqual(splitSentences(`${first} ${separator} ${second}`), [first, second]);
+  }
+  assert.deepEqual(splitSentences('Les prix baissent📉Élodie le confirme.'), ['Les prix baissent', 'Élodie le confirme.']);
+  const { claims } = extractClaims(`${first} 😱 ${second}`);
+  assert.deepEqual(claims.map(claim => claim.text), [first, second]);
+  assert.deepEqual(claims.map(claim => claim.query), ['bridge closed', 'road opened']);
+});
+
+test('keeps flags and hearts with the names that follow them', () => {
+  for (const sentence of [
+    'We flew from 🇫🇷 France to 🇮🇳 India',
+    'Tourists ❤️ New York in spring',
+    'Fans 🇨🇦 💙 Toronto in winter',
+    'The parade 🏳️‍🌈 Starts at noon'
+  ]) {
+    assert.deepEqual(splitSentences(sentence), [sentence]);
+  }
+});
+
+test('keeps punctuation splitting when the browser cannot compile emoji sequences', () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const context = {
+    ClaimLensRules: require('../rules.js'),
+    RegExp: class extends RegExp {
+      constructor(pattern, flags) {
+        if (flags?.includes('v')) throw new SyntaxError('Unsupported flag');
+        super(pattern, flags);
+      }
+    }
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../engine.js'), 'utf8'), context);
+  const first = 'The bridge closed today 😱 The road opened today.';
+  const sentences = context.ClaimLensEngine.splitSentences(first + ' Shops stayed open.');
+  assert.deepEqual([...sentences], [first, 'Shops stayed open.']);
+});
+
+test('keeps emoji within a sentence and does not treat plain digits as emoji', () => {
+  for (const sentence of ['I love 🍕 and pasta', 'A team of 👩‍🔬 researchers', 'We saw 🇮🇳 and 🇫🇷', 'About 30 London buses stopped.']) {
+    assert.deepEqual(splitSentences(sentence), [sentence]);
+  }
+});
+
 test('abbreviations do not end a sentence', () => {
   assert.deepEqual(splitSentences('Dr. Smith said it is safe. It is not.'), ['Dr. Smith said it is safe.', 'It is not.']);
   assert.deepEqual(splitSentences('The U.S. economy grew. It began on Jan. 5 last year.'), ['The U.S. economy grew.', 'It began on Jan. 5 last year.']);
   assert.deepEqual(splitSentences('She lives in the U.S. The house is big.'), ['She lives in the U.S.', 'The house is big.']);
 });
 
+test('splits after capitalized letter labels', () => {
+  assert.deepEqual(splitSentences('She takes Vitamin C. It helps with colds.'), ['She takes Vitamin C.', 'It helps with colds.']);
+  assert.deepEqual(splitSentences('He caught Hepatitis B. The virus spread.'), ['He caught Hepatitis B.', 'The virus spread.']);
+  assert.deepEqual(splitSentences('It began after World War I. Many countries joined.'), ['It began after World War I.', 'Many countries joined.']);
+  assert.deepEqual(splitSentences('She tested positive for Influenza A. She recovered.'), ['She tested positive for Influenza A.', 'She recovered.']);
+  assert.deepEqual(splitSentences('Patients were in Group B. They got a placebo.'), ['Patients were in Group B.', 'They got a placebo.']);
+  assert.deepEqual(splitSentences('He has Type A. The hospital agreed.'), ['He has Type A.', 'The hospital agreed.']);
+  assert.deepEqual(splitSentences('They chose Plan B. We agreed.'), ['They chose Plan B.', 'We agreed.']);
+});
+
+test('name initials stay together without swallowing a following sentence', () => {
+  assert.deepEqual(splitSentences('Leah W. Marsh signed it. It passed.'), ['Leah W. Marsh signed it.', 'It passed.']);
+  assert.deepEqual(splitSentences('J. K. Rivera wrote it.'), ['J. K. Rivera wrote it.']);
+  assert.deepEqual(splitSentences('He got vitamin C. It helped.'), ['He got vitamin C.', 'It helped.']);
+});
+
 test('skips questions, repeats and very short pieces', () => {
   const { claims } = extractClaims('Do you believe it? The Earth is flat. The Earth is flat. Wow.');
   assert.deepEqual(claims.map(claim => claim.text), ['The Earth is flat']);
+});
+
+test('keeps the first wording when only case or sentence endings differ', () => {
+  const { claims } = extractClaims('The bridge is closed. The bridge is closed! The bridge closed today. THE BRIDGE CLOSED TODAY.');
+  assert.deepEqual(claims.map(claim => claim.text), ['The bridge is closed', 'The bridge closed today']);
+});
+
+test('keeps different words and numbers distinct when skipping repeats', () => {
+  const { claims } = extractClaims('Fares rose 3.5%!! Fares rose 35%. Fares fell 3.5%. FARES ROSE 3.5%.');
+  assert.deepEqual(claims.map(claim => claim.text), ['Fares rose 3.5%!!', 'Fares rose 35%', 'Fares fell 3.5%']);
+});
+
+test('leaves @names, hashtags and links out of claims and search words', () => {
+  const claimsIn = text => extractClaims(text).claims.map(claim => claim.text);
+  const [post] = extractClaims('@user The bridge closed today https://t.co/abc').claims;
+  assert.equal(post.text, 'The bridge closed today');
+  assert.equal(post.query, 'bridge closed');
+  for (const text of [
+    '#breaking #news The bridge closed today',
+    'The bridge closed today #news @city_news.',
+    '@user: "The bridge closed today" #news https://t.co/abc',
+    'The bridge closed today (https://example.com/a_(b)).',
+    'The bridge https://example.com/a?b=c#d closed today. https://t.co/abc',
+    '"The bridge closed today #news."',
+    'The bridge closed today. #breaking #news #city'
+  ]) assert.deepEqual(claimsIn(text), ['The bridge closed today'], text);
+  assert.deepEqual(claimsIn('The bridge closed, https://example.com, on Monday'), ['The bridge closed, on Monday']);
+});
+
+// Each pair of brackets used to double the time, so 40 of them would never finish.
+test('reads a link with many brackets without hanging', () => {
+  const { claims } = extractClaims(`(https://a.com/${'()'.repeat(40)}x The bridge closed today.`);
+  assert.deepEqual(claims.map(claim => claim.text), ['The bridge closed today']);
+});
+
+test('keeps the word of a hashtag inside a sentence', () => {
+  const [claim] = extractClaims('The #vaccine was approved').claims;
+  assert.equal(claim.text, 'The vaccine was approved');
+  assert.equal(claim.query, 'vaccine approved');
+});
+
+test('leaves email addresses, numbers with # and names inside a sentence alone', () => {
+  for (const text of ['Email info@example.com for help', 'She is ranked #1', '#1 is the red team', 'Police said @user was arrested', 'He writes C# code', 'The main() function is slow', 'See example.com for more']) {
+    assert.deepEqual(extractClaims(text).claims.map(claim => claim.text), [text]);
+  }
 });
 
 test('marks opinions, unless the sentence also states something checkable', () => {
@@ -43,6 +158,38 @@ test('keeps the most checkable sentences in their original order and counts the 
 
 test('search words keep the topic and drop filler', () => {
   assert.equal(keywords('Studies prove that coffee always improves memory by 40%'), 'coffee memory');
+});
+
+test('search words keep New in a name even after an ordinary new', () => {
+  assert.equal(keywords('A new mayor took office in New York'), 'mayor office New York');
+});
+
+test('search words keep New at the start of a name', () => {
+  assert.equal(keywords('New Zealand banned the drug'), 'New Zealand banned drug');
+  assert.equal(keywords('New Delhi added bus routes'), 'New Delhi added bus');
+});
+
+test('search words still drop new when it describes a study', () => {
+  assert.equal(keywords('A new study looked at tea'), 'looked tea');
+  assert.equal(keywords('New research looked at tea'), 'looked tea');
+  assert.equal(keywords('New Research looked at tea'), 'looked tea');
+});
+
+test('search words keep dotted abbreviations such as U.S. and U.N.', () => {
+  assert.equal(keywords('The U.S. economy grew last year'), 'U.S. economy grew last');
+  assert.equal(keywords('The U.N. sent food to the city'), 'U.N. sent food city');
+  assert.equal(keywords('The U.S.A. economy grew'), 'U.S.A. economy grew');
+});
+
+test('search words drop a.m., p.m., e.g. and i.e.', () => {
+  assert.equal(keywords('The shop opens at 9 a.m. daily'), 'shop opens daily');
+  assert.equal(keywords('Fruit, e.g. apples, helps memory'), 'Fruit apples helps memory');
+  assert.equal(keywords('It closed at 9 p.m. i.e. late'), 'closed late');
+});
+
+test('a dotted abbreviation still counts as a word in a short claim', () => {
+  assert.deepEqual(extractClaims('U.S. economy grew.').claims.map(claim => claim.text), ['U.S. economy grew']);
+  assert.equal(notEnglish('The U.S. economy grew last year and people said so'), '');
 });
 
 test('status comes only from the sources added', () => {
@@ -76,4 +223,102 @@ test('the copied report lists each claim, its status and its sources', () => {
   ] });
   assert.match(text, /Original post: https:\/\/example\.com\/post/);
   assert.match(text, /The Earth is flat[\s\S]*Status: Contradicted[\s\S]*Space agency https:\/\/example\.com\/earth[\s\S]*The Earth is round/);
+});
+
+test('only copied examples warn about made-up sources immediately below the heading', () => {
+  const report = { sourceUrl: 'https://example.com/post', claims: [claimWith()] };
+  const note = 'This is an example. The sources are made up to show how a report works.';
+  const normal = toMarkdown(report);
+  assert.ok(normal.startsWith('# ClaimLens report\n\nOriginal post:'));
+  assert.ok(!normal.includes(note));
+  assert.equal(toMarkdown({ ...report, isDemo: false }), normal);
+  assert.equal(toMarkdown({ ...report, isDemo: true }), normal.replace('Original post:', `${note}\n\nOriginal post:`));
+});
+
+test('skips share buttons, newsletter prompts and copyright lines', () => {
+  const copied = ['Share on Facebook', 'Sign up for our newsletter', 'All rights reserved', 'The bank closed today'].join('\n');
+  assert.deepEqual(extractClaims(copied).claims.map(claim => claim.text), ['The bank closed today']);
+  const facts = ['Share prices fell on Monday.', 'Sign language is taught at the school.'];
+  assert.deepEqual(extractClaims(facts.join('\n')).claims.map(claim => claim.text), ['Share prices fell on Monday', 'Sign language is taught at the school']);
+});
+
+test('ignores navigation prompts without dropping claims about reader activity', () => {
+  const prompts = ['Read more at our site.', 'Follow us for updates.', 'Click here to subscribe.'];
+  const facts = ['Police follow new rules', 'Readers click 20 links a day', 'More people subscribe to the paper'];
+  const result = extractClaims([...prompts, ...facts].join('\n'));
+  assert.deepEqual(result.claims.map(claim => claim.text), facts);
+  assert.equal(result.skipped, 0);
+});
+
+test('text mostly in another writing system is not English', () => {
+  for (const text of [
+    '新研究證明咖啡有效。', '新研究證明 iPhone 有效。', '新しい研究でコーヒーの効果が証明された。', '새로운 연구가 커피의 효과를 증명했다.',
+    'Новое исследование доказало пользу кофе.', 'دراسة جديدة تثبت فائدة القهوة.', 'नई स्टडी ने साबित किया कि कॉफी असरदार है।',
+    '新研究證明咖啡有效。 #coffee https://example.com/a-long-english-address'
+  ]) assert.equal(notEnglish(text), 'other-script', text);
+});
+
+test('other languages in Latin letters are not English', () => {
+  for (const text of [
+    'Los precios subieron. El banco actuó ayer.', 'Os preços subiram. O banco agiu ontem.', 'Les prix ont augmenté. La banque a réagi hier.',
+    'I prezzi sono aumentati. La banca ha agito ieri.', 'Die Preise sind wieder gestiegen. Die Bank hat nicht reagiert.',
+    'De prijzen zijn gestegen. De bank heeft gisteren ingegrepen.', 'Fiyatlar arttı ve banka dün harekete geçti.',
+    'Harga yang naik tidak akan turun.', 'Giá đã tăng. Ngân hàng đã hành động hôm qua.',
+    // No word here is on a list, but English text this long would have some common words.
+    'Bei ilipanda sana jana. Benki kuu ilichukua hatua haraka. Wananchi wengi walifurahi kusikia habari hizo. Serikali ilisema itasaidia wakulima wadogo wote nchini.'
+  ]) assert.equal(notEnglish(text), 'other-language', text);
+});
+
+test('English with foreign names or words is still English', () => {
+  for (const text of [
+    'Bitcoin hits record high', 'Coffee prevents cancer', 'Real Madrid beat Paris Saint-Germain 3-1', 'Los Angeles and Las Vegas flood', 'El Niño hits Peru',
+    'Banco de la Nación raised rates.', 'The restaurant La Casa de los Niños closed.', 'José García met François Müller in São Paulo.', 'Élodie said Émile agreed.',
+    'The naïve café owner lost his résumé.', 'He said "no pasarán" and left.', 'It costs $5 per person per day.', 'The UN said the UN met.',
+    'The word 新聞 means news in Chinese.', 'Tokyo (東京) is the capital of Japan.', '𝗕𝗿𝗲𝗮𝗸𝗶𝗻𝗴: 𝘁𝗵𝗲 𝗯𝗮𝗻𝗸 𝗵𝗮𝘀 𝗳𝗮𝗶𝗹𝗲𝗱.', '5,000 👍'
+  ]) assert.equal(notEnglish(text), '', text);
+});
+
+test('a post that is half English gets no note', () => {
+  for (const text of [
+    'The bank raised rates today and people are angry. El banco subió las tasas hoy y la gente está enojada.',
+    'Prices rose again and the bank did nothing. Les prix ont encore augmenté et la banque n\'a rien fait.',
+    'The price of bread will go up. Der Preis für Brot wird steigen.',
+    'Breaking news from the capital. 首都發生重大新聞。'
+  ]) assert.equal(notEnglish(text), '', text);
+});
+
+test('the language check stays fast on long unusual text', () => {
+  const start = Date.now();
+  for (const text of [' '.repeat(50000), 'A'.repeat(50000), 'A de '.repeat(10000), 'é'.repeat(50000), "a'".repeat(25000), 'A' + ' de'.repeat(16000)]) notEnglish(`Word ${text} word`);
+  assert.ok(Date.now() - start < 2000);
+});
+
+const found = text => findMatches(text).map(match => `${match.id}: ${text.slice(match.start, match.end)}`);
+
+test('each sign knows which words caused it', () => {
+  assert.deepEqual(found('New research proves that coffee improves memory by 40%'),
+    ['recency: New research', 'vague-source: research proves', 'cause: improves', 'number: 40%']);
+  assert.deepEqual(findMatches('It fell by 40% and 1.5 million'), [{ id: 'number', start: 11, end: 14 }, { id: 'number', start: 19, end: 30 }]);
+  assert.deepEqual(found('The sky is blue'), []);
+});
+
+test('word positions are right after ignored text', () => {
+  assert.deepEqual(found('On October 1, 2024 the B12 trial cost $5'), ['date: October 1, 2024', 'number: $5']);
+  assert.deepEqual(found('In 2019 and in 2020, 30 people with COVID-19 left'), ['date: 2019', 'date: 2020', 'number: 30']);
+});
+
+test('matches of one sign that overlap or touch become one', () => {
+  assert.deepEqual(found('Prices rose 40 percent'), ['number: 40 percent']);
+  assert.deepEqual(found('Everyone knows it’s 100% safe').filter(item => /absolute|common/.test(item)),
+    ['absolute: Everyone', 'common-knowledge: Everyone knows', 'absolute: 100%']);
+});
+
+test('curly quotes, emoji and accents do not move the positions', () => {
+  assert.deepEqual(found('🔥 “Zoë” won’t say: it’s common knowledge that Café Nº 5 kills'), ['common-knowledge: it’s common knowledge', 'number: 5', 'cause: kills']);
+});
+
+test('the signs are the same as the marked words', () => {
+  for (const text of ['Experts say it always works', 'Share this now!', 'It opened in 2019', 'A third of adults skip breakfast']) {
+    assert.deepEqual([...new Set(findMatches(text).map(match => match.id))].sort(), findFlags(text).sort());
+  }
 });

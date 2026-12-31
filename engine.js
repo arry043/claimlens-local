@@ -2,7 +2,7 @@
 // whether a claim is true: a claim's status comes only from the sources the reader adds.
 (function (root) {
   const isNode = typeof module !== 'undefined' && module.exports;
-  const { RULES, OPINION, HARD_SIGNS } = isNode ? require('./rules.js') : root.ClaimLensRules;
+  const { RULES, OPINION, HARD_SIGNS, NAVIGATION } = isNode ? require('./rules.js') : root.ClaimLensRules;
 
   const MAX_CLAIMS = 8;
   const MIN_WORDS = 3;
@@ -38,14 +38,38 @@
   const TITLE = /\b(?:Dr|Mr|Mrs|Ms|Prof|St|vs|Gen|Sen|Rep|Gov)\.$/;
   // After these, the sentence goes on only if the next word starts in lower case or is a number.
   const ABBREVIATION = /(?:\b(?:[A-Za-z]\.){2,}|\b(?:etc|approx|est|Inc|Ltd|Co|Corp|No|Jan|Feb|Mar|Apr|Aug|Sept?|Oct|Nov|Dec)\.)$/;
+  // Keep initials at the start or after a name with the capitalized word that follows.
+  const NAME_INITIAL = /(?:^|(?:\p{Lu}[\p{L}'’-]+|\p{Lu}\.)\s)\p{Lu}\.$/u;
+
+  // These labels end in a letter that looks like a name initial.
+  const LETTER_LABEL = /\b(?:vitamin|hepatitis|influenza|flu|strep|world war|type|group|grade|class|plan|team|phase|stage|part|section|appendix)\s+[A-Z]\.$/i;
+
+  // Keep the engine usable in browsers that don't support Unicode sets.
+  let emojiRun, emoji;
+  try {
+    emoji = new RegExp(String.raw`\p{RGI_Emoji}`, 'gv');
+    emojiRun = new RegExp(String.raw`(?:${emoji.source}\uFE0F?[\p{Zs}\t]*)+`, 'gv');
+  } catch { /* Fall back to punctuation and line breaks. */ }
+
+  // Flags and hearts often precede a name. Check the first character of each whole emoji.
+  const FLAG_OR_HEART = /^[\p{Regional_Indicator}🏳🏴🏁🚩🎌❤♥❣💕💞💓💗💖💘💝💟💔🩷🧡💛💚💙🩵💜🤎🖤🩶🤍]/u;
 
   function splitSentences(text) {
     const sentences = [];
+    if (emojiRun) {
+      text = text.replace(emojiRun, (run, start) => {
+        if (!/^\p{Lu}/u.test(text.slice(start + run.length))) return run;
+        return run.match(emoji).every(symbol => FLAG_OR_HEART.test(symbol)) ? run : '\n';
+      });
+    }
     for (const line of text.split(/\r?\n/)) {
       let current = '';
-      // A sentence ends at . ! or ? followed by a space, so 3.5 and example.com stay whole.
-      for (const piece of line.split(/(?<=[.!?]["”’')\]]*)\s+/)) {
-        const carriesOn = TITLE.test(current) || (ABBREVIATION.test(current) && /^[a-z\d]/.test(piece));
+      // A sentence ends at . ! ? or … followed by a space, so 3.5 and example.com stay whole.
+      for (const piece of line.split(/(?<=[.!?…]["”’')\]]*)\s+/)) {
+        const carriesOn = TITLE.test(current) ||
+          (/…["”’')\]]*$/.test(current) && /^\p{Ll}/u.test(piece)) ||
+          (ABBREVIATION.test(current) && /^[a-z\d]/.test(piece)) ||
+          (NAME_INITIAL.test(current) && !LETTER_LABEL.test(current) && /^\p{Lu}/u.test(piece));
         if (current && !carriesOn) { sentences.push(current); current = ''; }
         current = current ? `${current} ${piece}` : piece;
       }
@@ -54,35 +78,144 @@
     return sentences.map(sentence => sentence.trim()).filter(Boolean);
   }
 
+  // A web link without the punctuation after it. Brackets inside the link belong to it.
+  // Each character can match in only one way, or a link with many brackets would hang the page.
+  const WEB_LINK = String.raw`\b(?:https?:\/\/|www\.)(?:\([^\s()]*\)|\((?![^\s()]*\))|[^\s(])*?(?=[)\]"”’'.,;:!?…]*(?:\s|$))`;
+  // A link goes together with the brackets around it and the space or comma before it.
+  const LINK = new RegExp(String.raw`[\s,]{0,3}(?:\(${WEB_LINK}\)|\[${WEB_LINK}\]|${WEB_LINK})`, 'gi');
+  // An @name or a hashtag. "#1" is a number, not a hashtag.
+  const TAG = String.raw`(?:@[\p{L}\p{N}_]+(?:[.@-][\p{L}\p{N}_]+)*|#(?=[\p{N}_]*\p{L})[\p{L}\p{N}_]+)`;
+  // Opening quotes, brackets and bullets, together with any tags among them.
+  const LEADING = new RegExp(String.raw`^(?:[\s"“‘'(\[•*-]|${TAG}[,:]?(?=\s|$))+`, 'u');
+  const TRAILING_TAGS = new RegExp(String.raw`(?:[\s,;:–—-]{1,5}${TAG})+(?=[.!?…"”’']*$)`, 'u');
+  const INNER_HASHTAG = /(^|[\s"“‘'(\[])#(?=[\p{N}_]*\p{L})/gu;
+
   function cleanClaim(sentence) {
-    const text = sentence.replace(/^[\s"“‘'(\[•*-]+/, '').replace(/[\s"”’')\]]+$/, '');
-    return ABBREVIATION.test(text) ? text : text.replace(/\.+$/, '');
+    const text = sentence.replace(LINK, '').replace(LEADING, '').replace(TRAILING_TAGS, '')
+      .replace(/[\s"”’')\]]+$/, '').replace(INNER_HASHTAG, '$1');
+    return ABBREVIATION.test(text) ? text : text.replace(/[.…]+$/, '');
+  }
+
+  const SEARCHES = new Map(RULES.map(rule => [rule, rule.patterns.map(pattern => new RegExp(pattern.source, pattern.flags + 'g'))]));
+
+  // Each part of the text that caused a warning sign: [{ id, start, end }], in the order of the text.
+  // Matches of the same sign that overlap or touch become one.
+  function findMatches(text) {
+    const plain = text.replace(/[‘’]/g, "'");
+    const found = [];
+    for (const [rule, patterns] of SEARCHES) {
+      // Ignored text becomes one space, so remember where each part of the rest came from.
+      const parts = [];
+      let target = '';
+      let from = 0;
+      const keep = to => { parts.push({ at: target.length, from }); target += plain.slice(from, to); };
+      for (const skipped of rule.ignore ? plain.matchAll(rule.ignore) : []) {
+        keep(skipped.index);
+        target += ' ';
+        from = skipped.index + skipped[0].length;
+      }
+      keep(plain.length);
+      const original = index => {
+        const part = parts.findLast(item => item.at <= index);
+        return part.from + index - part.at;
+      };
+
+      const matches = patterns.flatMap(pattern => [...target.matchAll(pattern)])
+        .map(match => ({ id: rule.id, start: original(match.index), end: original(match.index + match[0].length - 1) + 1 }))
+        .sort((a, b) => a.start - b.start);
+      for (const match of matches) {
+        const last = found.at(-1);
+        if (last?.id === rule.id && match.start <= last.end) last.end = Math.max(last.end, match.end);
+        else found.push(match);
+      }
+    }
+    return found.sort((a, b) => a.start - b.start || a.end - b.end);
   }
 
   function findFlags(text) {
-    const plain = text.replace(/[‘’]/g, "'");
-    return RULES.filter(rule => {
-      const target = rule.ignore ? plain.replace(rule.ignore, ' ') : plain;
-      return rule.patterns.some(pattern => pattern.test(target));
-    }).map(rule => rule.id);
+    const found = new Set(findMatches(text).map(match => match.id));
+    return RULES.map(rule => rule.id).filter(id => found.has(id));
   }
 
   function isOpinion(text, flags) {
     return OPINION.test(text) && !flags.some(id => HARD_SIGNS.includes(id));
   }
 
+  // Dotted abbreviations such as "U.S." stay one word, so they can be search words.
+  // The lookbehind keeps the tail of a longer word, such as "example.com", out of it.
   function wordsIn(text) {
-    return text.match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu) || [];
+    return text.match(/(?<![\p{L}\p{N}])\p{L}(?:\.\p{L})+\.?|[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu) || [];
   }
 
+  // Dotted abbreviations that say nothing about the topic.
+  const NOT_SEARCH_WORDS = new Set(['a.m', 'p.m', 'e.g', 'i.e']);
+
   function keywords(text) {
-    const seen = new Set();
-    const topic = wordsIn(text).filter(word => {
+    const words = wordsIn(text);
+    const topic = new Map();
+    for (const [i, word] of words.entries()) {
       const key = word.toLowerCase();
-      if (key.length < 2 || /^\d+$/.test(key) || /['’]/.test(key) || STOPWORDS.has(key) || seen.has(key)) return false;
-      return seen.add(key);
-    });
-    return topic.slice(0, MAX_KEYWORDS).join(' ') || wordsIn(text).slice(0, 6).join(' ');
+      if (key.length < 2 || /^\d+$/.test(key) || /['’]/.test(key) || STOPWORDS.has(key) || NOT_SEARCH_WORDS.has(key.replace(/\.$/, '')) || topic.has(key)) continue;
+      // Keep "New" only with a capitalized search word and room for both.
+      if (words[i - 1] === 'New' && /^\p{Lu}/u.test(word) && topic.size + 1 < MAX_KEYWORDS) {
+        topic.set('new', 'New');
+      }
+      topic.set(key, word);
+      if (topic.size === MAX_KEYWORDS) break;
+    }
+    return topic.size ? [...topic.values()].join(' ') : words.slice(0, 6).join(' ');
+  }
+
+  const toSet = words => new Set(words.split(' '));
+
+  // Common English words that few other languages use.
+  const ENGLISH = toSet('the and of to with that this it are be been have has you they we his her their our will would can could should not but if from by or what when who how why your about after more than because says said');
+
+  // A few very common words of other languages, one line each. Words that are also English, such as "die" and "son", are left out.
+  const NOT_ENGLISH = toSet([
+    'el los las del una que por para como pero está fue y', // Spanish
+    'os da dos uma não ao pelo foi são também', // Portuguese
+    'le les des une et est dans qui sur avec pas', // French
+    'il gli di che della sono più è', // Italian
+    'der das dem ein eine und ist sind nicht mit auf von wird', // German
+    'het een en zijn niet voor op ook heeft', // Dutch
+    'och att det som är av inte ikke og er', // Swedish, Danish and Norwegian
+    'yang dan di dengan untuk ini itu tidak akan', // Indonesian and Malay
+    've bir bu için ile çok daha', // Turkish
+    'na nie się że jest są jak', // Polish
+    'la de un se' // Several
+  ].join(' '));
+  // English words that keep their accents.
+  const ACCENTED_ENGLISH = toSet('café cafés résumé résumés naïve fiancé fiancée cliché clichés décor façade jalapeño jalapeños déjà à');
+
+  // Small words inside a name, such as "Banco de la Nación" and "Ludwig van der Berg".
+  const NAME_PARTICLES = /(?<=\p{Lu}[\p{L}'’-]{0,30})(?:\s(?:de|del|della|di|da|do|dos|das|du|des|la|las|los|el|le|van|von|der|den|y|e|et|und|en)){1,3}(?=\s\p{Lu})/gu;
+  // From this many words on, English text has at least a few of the common words.
+  const LONG_TEXT = 20;
+
+  // Returns 'other-script' or 'other-language' when the text does not look like English, or '' when it does.
+  // Short texts give few clues, so when in doubt the answer is ''.
+  function notEnglish(text) {
+    // Some posts use bold or italic look-alike letters. NFKC turns them back into plain ones.
+    const plain = text.normalize('NFKC').replace(LINK, ' ').replace(new RegExp(TAG, 'gu'), ' ');
+    const count = pattern => (plain.match(pattern) || []).length;
+    const latin = count(/\p{Script=Latin}/gu);
+    // One of these characters says about as much as three letters.
+    const dense = count(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu);
+    if (count(/\p{L}/gu) - latin + dense * 2 > latin) return 'other-script';
+
+    const all = wordsIn(plain).filter(word => /\p{L}/u.test(word));
+    const english = all.filter(word => ENGLISH.has(word.toLowerCase().replace(/['’].*$/, ''))).length;
+    const other = wordsIn(plain.replace(NAME_PARTICLES, ' ')).filter((word, i, words) => {
+      // A capital can start a name, such as "Los Angeles" or "El Niño", or be an abbreviation, such as "UN".
+      if (/^\p{Lu}/u.test(word) && (/^\p{Lu}{2}/u.test(word) || !/^\p{Ll}/u.test(words[i + 1] || ''))) return false;
+      const key = word.toLowerCase();
+      return NOT_ENGLISH.has(key) || (word === key && /[^\p{ASCII}’]/u.test(word) && !ACCENTED_ENGLISH.has(key));
+    }).length;
+    // A post that is half English is not flagged, so the other words must clearly win.
+    const looksOther = other >= 2 && other > english * 2;
+    const lacksEnglish = all.length >= LONG_TEXT && english < all.length * 0.03;
+    return looksOther || lacksEnglish ? 'other-language' : '';
   }
 
   function extractClaims(text) {
@@ -90,7 +223,14 @@
     const candidates = splitSentences(text)
       .filter(sentence => !/\?["”’')\]]*$/.test(sentence))
       .map(cleanClaim)
-      .filter(sentence => wordsIn(sentence).length >= MIN_WORDS && !seen.has(sentence) && seen.add(sentence))
+      .filter(sentence => !NAVIGATION.test(sentence))
+      .filter(sentence => {
+        if (wordsIn(sentence).length < MIN_WORDS) return false;
+        const key = sentence.replace(/[.!…]+$/, '').toLowerCase();
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
       .map((sentence, order) => {
         const flags = findFlags(sentence);
         const weight = RULES.filter(rule => flags.includes(rule.id)).reduce((sum, rule) => sum + rule.weight, 0);
@@ -133,6 +273,7 @@
 
   function toMarkdown(report) {
     const lines = ['# ClaimLens report', ''];
+    if (report.isDemo) lines.push('This is an example. The sources are made up to show how a report works.', '');
     if (report.sourceUrl) lines.push(`Original post: ${report.sourceUrl}`, '');
     report.claims.forEach((claim, index) => {
       lines.push(`## ${index + 1}. ${claim.text}`, '', `Status: ${claimStatus(claim).label}`, '');
@@ -146,7 +287,7 @@
     return lines.join('\n');
   }
 
-  const api = { extractClaims, splitSentences, findFlags, keywords, claimStatus, searchLinks, webAddress, toMarkdown, RULES, RELATIONSHIPS, MAX_CLAIMS };
+  const api = { extractClaims, notEnglish, splitSentences, findMatches, findFlags, keywords, claimStatus, searchLinks, webAddress, toMarkdown, RULES, RELATIONSHIPS, MAX_CLAIMS };
   if (isNode) module.exports = api;
   else root.ClaimLensEngine = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
